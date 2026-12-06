@@ -9,7 +9,8 @@ is no longer a supported build dependency.
 On Ubuntu/WSL:
 
 ```sh
-sudo apt install build-essential cmake ninja-build qt6-base-dev libqt6serialport6-dev
+sudo apt install build-essential cmake ninja-build qt6-base-dev qt6-serialport-dev
+# Ubuntu 24.04 and older call the last package libqt6serialport6-dev.
 cmake -S gui -B build/gui-qt6-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build/gui-qt6-linux --parallel 4
 ctest --test-dir build/gui-qt6-linux --output-on-failure

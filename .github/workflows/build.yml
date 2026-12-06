@@ -26,7 +26,11 @@ jobs:
             grep -q "^## \[${version}\] - [0-9]" CHANGELOG.md   # dated, not "unreleased"
           fi
       - name: Install Qt 6
-        run: sudo apt-get update && sudo apt-get install -y qt6-base-dev libqt6serialport6-dev ninja-build
+        # Ubuntu 26.04 renamed libqt6serialport6-dev to qt6-serialport-dev.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev ninja-build
+          sudo apt-get install -y qt6-serialport-dev || sudo apt-get install -y libqt6serialport6-dev
       - name: Configure and build
         run: cmake -S gui -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON && cmake --build build --parallel 4
       - name: Test GUI and simulated serial reader
