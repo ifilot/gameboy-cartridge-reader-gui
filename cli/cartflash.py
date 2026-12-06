@@ -41,6 +41,11 @@ import time
 import serial
 from serial.tools import list_ports
 
+# Released together with the GUI: keep equal to PROGRAM_VERSION in
+# gui/src/config.h (CI checks it).
+__version__ = "2.0.0"
+FIRMWARE_MAJOR = 3                          # the protocol this version speaks
+
 BANK = 0x4000
 BLOCK = 0x1000
 READER_USB = (0x2341, 0x0036)
@@ -71,13 +76,16 @@ class Reader:
         time.sleep(0.2)
         self.s.reset_input_buffer()
         info = self.command(b"READINFO", 16)
-        if not info.startswith(b"GBCR-AVR-V3"):
+        if not info.startswith(b"GBCR-AVR-V"):
             raise CartError(f"{port}: not a GBCR reader ({info!r})")
         self.version = info.split(b"\0")[0].decode("ascii", "replace")
         try:
             numbers = tuple(int(n) for n in self.version.rsplit("V", 1)[1].split("."))
         except ValueError:
-            numbers = (3, 0, 0)
+            raise CartError(f"{port}: unreadable firmware version ({info!r})") from None
+        if numbers[0] != FIRMWARE_MAJOR:
+            raise CartError(f"{port}: firmware {self.version} is not supported; "
+                            f"cartflash {__version__} needs firmware {FIRMWARE_MAJOR}.x")
         self.banked = numbers >= (3, 1)          # WBhhhhbb, new in 3.1.0
         self.command(b"STATUS00", 2)            # clear an old failure
 
@@ -247,6 +255,8 @@ def progress(text: str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--version", action="version",
+                    version=f"cartflash {__version__} (reader firmware {FIRMWARE_MAJOR}.x)")
     ap.add_argument("--port", help="serial port of the reader (default: find it)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info", help="show the flash and the ROM header")

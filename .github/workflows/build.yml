@@ -15,6 +15,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check versions (GUI, CLI, changelog and tag)
+        run: |
+          gui=$(sed -n 's/^#define PROGRAM_VERSION "\(.*\)"/\1/p' gui/src/config.h)
+          cli=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' cli/cartflash.py)
+          echo "GUI ${gui}, CLI ${cli}"
+          test -n "${gui}" && test "${gui}" = "${cli}"
+          grep -q "^## \[${gui}\]" CHANGELOG.md
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            test "${GITHUB_REF_NAME}" = "v${gui}"
+            grep -q "^## \[${gui}\] - [0-9]" CHANGELOG.md   # dated, not "unreleased"
+          fi
       - name: Install Qt 6
         run: sudo apt-get update && sudo apt-get install -y qt6-base-dev libqt6serialport6-dev ninja-build
       - name: Configure and build

@@ -65,3 +65,17 @@ that it answers as a GBCR. Under WSL, run it with the Windows Python
 Reader firmware 3.1.0 or later writes even banks with the banked flash command
 `WB` (512 KiB in about 45 s); older firmware needs six bus writes per byte
 (about 4 minutes).
+
+## Versions
+
+The GUI and `cartflash.py` are released together under one
+[semantic version](https://semver.org/) (`PROGRAM_VERSION` in
+[gui/src/config.h](gui/src/config.h) and `__version__` in
+[cli/cartflash.py](cli/cartflash.py); CI checks that they agree), tagged
+`vX.Y.Z`. [CHANGELOG.md](CHANGELOG.md) lists the changes and the reader
+firmware each release needs.
+
+| GUI and CLI | Reader firmware |
+|---|---|
+| 2.0.0 | 3.x (`WB` for faster flashing with 3.1 or later) |
+| 1.0.0 | 2.0.0 |
