@@ -3,8 +3,8 @@
 Cartridge Reader (GBCR, firmware GBCR-AVR-V3).
 
     cartflash.py info
-    cartflash.py flash build/testrom.gb
-    cartflash.py verify build/testrom.gb
+    cartflash.py flash testrom.gb
+    cartflash.py verify testrom.gb
     cartflash.py read dump.gb [--banks 32]
     cartflash.py watch          (live view of the data lines, for repairs)
 
