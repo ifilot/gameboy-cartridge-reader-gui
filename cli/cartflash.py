@@ -24,9 +24,11 @@ register window.
 
   bank 0       odd bank selected, WRST at 0x0000-0x3FFF
   odd bank N   bank N selected, WRST at 0x4000-0x7FFF
-  even bank N  per byte, with WR: bank 1, AA>5555, 55>2AAA, A0>5555,
-               bank N, data>address (the bank switch in between is a write
-               the flash does not see)
+  even bank N  firmware 3.1+: WBhhhhbb, 256 bytes; the firmware selects
+               bank 1 for the unlock and bank N for the data itself.
+               Older firmware: per byte, with WR: bank 1, AA>5555, 55>2AAA,
+               A0>5555, bank N, data>address (about 17 s per bank).
+               The bank switch in between is a write the flash does not see.
 
 Erasing is a chip erase with WR. Every bank is read back and compared.
 """
@@ -71,6 +73,12 @@ class Reader:
         info = self.command(b"READINFO", 16)
         if not info.startswith(b"GBCR-AVR-V3"):
             raise CartError(f"{port}: not a GBCR reader ({info!r})")
+        self.version = info.split(b"\0")[0].decode("ascii", "replace")
+        try:
+            numbers = tuple(int(n) for n in self.version.rsplit("V", 1)[1].split("."))
+        except ValueError:
+            numbers = (3, 0, 0)
+        self.banked = numbers >= (3, 1)          # WBhhhhbb, new in 3.1.0
         self.command(b"STATUS00", 2)            # clear an old failure
 
     def command(self, cmd: bytes, reply: int = 0) -> bytes:
@@ -157,9 +165,19 @@ class Cart:
                          wr(0x5555, 0xA0), wr(0x2000, bank), wr(0x4000 + o, data[o])]
         self.r.writes(cmds)
 
+    def program_wb(self, bank: int, data: bytes) -> None:
+        for o in range(0, BANK, 256):
+            chunk = data[o:o + 256]
+            if chunk != b"\xFF" * 256:
+                self.r.command(b"WB%04X%02X" % (0x4000 + o, bank))
+                self.r.s.write(chunk)
+        self.r.check(f"bank {bank}")
+
     def program(self, bank: int, data: bytes) -> None:
         if bank & 1 or bank == 0:
             self.program_wrst(bank, data)
+        elif self.r.banked:
+            self.program_wb(bank, data)
         else:
             self.program_wr(bank, data)
 
@@ -253,7 +271,7 @@ def main() -> int:
             return 0
         cart = Cart(reader)
         chip, banks = cart.probe()
-        print(f"{port}: {chip}, {banks} banks of 16 KiB")
+        print(f"{port}: {reader.version}, {chip}, {banks} banks of 16 KiB")
 
         if args.cmd == "info":
             header = cart.read_bank(0)[0x100:0x150]
@@ -266,8 +284,9 @@ def main() -> int:
             progress("erasing")
             cart.chip_erase()
             for b, data in enumerate(image):
+                slow = not (b & 1 or b == 0 or reader.banked)
                 progress(f"bank {b:2}/{len(image) - 1}: programming"
-                         + ("" if b & 1 or b == 0 else " (byte by byte)"))
+                         + (" (byte by byte)" if slow else ""))
                 cart.program(b, data)
                 progress(f"bank {b:2}/{len(image) - 1}: verifying")
                 cart.verify(b, data, retry=True)
