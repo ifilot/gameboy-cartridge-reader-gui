@@ -6,17 +6,22 @@
 
 /* ---- the cartridge ----------------------------------------------------- */
 
-/* Flash address of a cartridge address: FA14..18 = A14 & bank, bank 0 as 1. */
+/* Flash address of a cartridge address. ATF1502: FA14..18 = A14 & bank,
+ * bank 0 as 1. Simple: A0..A14 as they are, A15..A18 low. */
 static uint32_t flash_address(const fake_t *f, unsigned a)
 {
     uint32_t bank = f->bank ? f->bank : 1;
+    if (f->simple)
+        return a & 0x7FFFu;
     return ((a & 0x4000u) ? bank << 14 : 0) | (a & 0x3FFFu);
 }
 
-static uint8_t bus_read(const fake_t *f, unsigned a)
+static uint8_t bus_read(fake_t *f, unsigned a)
 {
     if (f->floating || a >= 0x8000)
         return (uint8_t)a;                      /* the reader's address byte */
+    if (f->unstable)
+        return (uint8_t)(0x5F ^ (((++f->reads * 2654435761u) >> 24) & 0x21));
     if (f->sst_id_mode && (a & 0x3FFFu) < 2)
         return (a & 1) ? f->device_id : 0xBF;
     return f->flash[flash_address(f, a) % f->flash_size];
@@ -28,6 +33,8 @@ static void flash_write(fake_t *f, unsigned a, uint8_t v)
     uint32_t fa = flash_address(f, a) % f->flash_size;
     unsigned cmd = fa & 0x7FFFu;
 
+    if (f->mask_rom)
+        return;
     if (v == 0xF0 && f->sst_cycle != 3) {       /* exit ID mode / reset */
         f->sst_cycle = 0;
         f->sst_id_mode = 0;
@@ -61,9 +68,12 @@ static void flash_write(fake_t *f, unsigned a, uint8_t v)
     }
 }
 
-/* /WR: the bank register at 0x2000-0x27FF, the flash elsewhere below 0x8000. */
+/* /WR: the bank register at 0x2000-0x27FF, the flash elsewhere below 0x8000.
+ * The simple board does not connect WR. */
 static void wr_write(fake_t *f, unsigned a, uint8_t v)
 {
+    if (f->simple)
+        return;
     if (a >= 0x2000 && a < 0x2800)
         f->bank = v & 0x1F;
     else if (a < 0x8000)
@@ -109,6 +119,27 @@ static void fail(fake_t *f, uint8_t status)
         f->status = status;
 }
 
+/* The firmware's flash ID (DEVIDSST), and its check before WRST, WB and ESST. */
+static void read_id(fake_t *f, uint8_t id[2])
+{
+    audio_write(f, 0x5555, 0xAA);
+    audio_write(f, 0x2AAA, 0x55);
+    audio_write(f, 0x5555, 0x90);
+    id[0] = bus_read(f, 0);
+    id[1] = bus_read(f, 1);
+    audio_write(f, 0, 0xF0);
+}
+
+static int supported_flash(fake_t *f)
+{
+    uint8_t id[2];
+    read_id(f, id);
+    if (id[0] == 0xBF && id[1] >= 0xB5 && id[1] <= 0xB7)
+        return 1;
+    fail(f, 7);                                 /* unsupported flash ID */
+    return 0;
+}
+
 /* The firmware's byte program: unlock with AUDIO, then check the byte. */
 static void program_byte(fake_t *f, unsigned a, uint8_t v)
 {
@@ -123,6 +154,18 @@ static void program_byte(fake_t *f, unsigned a, uint8_t v)
 static void run_payload(fake_t *f)
 {
     unsigned i;
+    if (f->payload == 'D') {                    /* discarded: no flash, no write */
+        f->payload = 0;
+        return;
+    }
+    for (i = 0; i < 256; i++) {                 /* only 1 -> 0 without an erase */
+        uint8_t now = bus_read(f, f->payload_address + i);
+        if ((now & f->payload_data[i]) != f->payload_data[i]) {
+            fail(f, 5);
+            f->payload = 0;
+            return;
+        }
+    }
     for (i = 0; i < 256; i++) {
         unsigned a = f->payload_address + i;
         if (f->payload == 'B') {                /* WB: bank 1 to unlock */
@@ -160,6 +203,11 @@ static void run_command(fake_t *f)
         uint8_t s[2] = {f->status, 0};
         reply(f, s, 2);
         f->status = 0;
+    } else if (memcmp(c, "READHDR0", 8) == 0) {
+        uint8_t header[0x150];
+        for (i = 0; i < sizeof header; i++)
+            header[i] = bus_read(f, i);
+        reply(f, header, sizeof header);
     } else if (memcmp(c, "RDBK", 4) == 0 && hex(c + 4, 4, &a)) {
         uint8_t block[0x1000];
         for (i = 0; i < 0x1000; i++)
@@ -170,24 +218,44 @@ static void run_command(fake_t *f)
         wr_write(f, a, (uint8_t)v);
     } else if (memcmp(c, "DEVIDSST", 8) == 0) {
         uint8_t id[2];
-        audio_write(f, 0x5555, 0xAA);
-        audio_write(f, 0x2AAA, 0x55);
-        audio_write(f, 0x5555, 0x90);
-        id[0] = bus_read(f, 0);
-        id[1] = bus_read(f, 1);
-        audio_write(f, 0, 0xF0);
+        read_id(f, id);
         reply(f, id, 2);
     } else if (memcmp(c, "WRST", 4) == 0 && hex(c + 4, 4, &a)) {
         f->wrst_commands++;
-        f->payload = 'S';
+        f->payload = supported_flash(f) ? 'S' : 'D';
         f->payload_address = a;
         f->payload_len = 0;
     } else if (memcmp(c, "WB", 2) == 0 && has_wb(f) && hex(c + 2, 4, &a) && hex(c + 6, 2, &v)) {
         f->wb_commands++;
-        f->payload = 'B';
+        wr_write(f, 0x2000, 1);                 /* the ID needs an odd bank */
+        f->payload = supported_flash(f) ? 'B' : 'D';
+        if (f->payload == 'B')
+            wr_write(f, 0x2000, (uint8_t)v);
         f->payload_address = a;
         f->payload_bank = v;
         f->payload_len = 0;
+    } else if (memcmp(c, "ESST", 4) == 0 && hex(c + 4, 4, &a)) {
+        uint8_t ok[2] = {0x00, 0x01}, bad[2] = {0xFF, 0xFF};
+        int blank = 1;
+        f->esst_commands++;
+        if ((a & 0xFFF) || a > 0x7000) {
+            fail(f, 2);                         /* invalid address */
+        } else if (!supported_flash(f)) {
+            reply(f, bad, 2);
+        } else {                                /* sector erase with AUDIO */
+            audio_write(f, 0x5555, 0xAA);
+            audio_write(f, 0x2AAA, 0x55);
+            audio_write(f, 0x5555, 0x80);
+            audio_write(f, 0x5555, 0xAA);
+            audio_write(f, 0x2AAA, 0x55);
+            audio_write(f, a, 0x30);
+            for (i = 0; i < 0x1000; i++)
+                if (bus_read(f, a + i) != 0xFF)
+                    blank = 0;
+            if (!blank)
+                fail(f, 5);
+            reply(f, blank ? ok : bad, 2);
+        }
     } else {
         fail(f, 1);                             /* invalid command */
     }

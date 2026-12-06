@@ -1,2 +1,5 @@
 # CMake build of cartflash (see README)
 /build-cli/
+
+# GUI builds (gui/README.md, gui/tools/build-windows.sh)
+/build/

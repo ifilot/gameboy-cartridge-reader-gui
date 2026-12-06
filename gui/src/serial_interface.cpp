@@ -23,7 +23,16 @@
 #include <QElapsedTimer>
 #include <QRegularExpression>
 #include <QThread>
+#include <chrono>
 #include <stdexcept>
+
+// Time for the shared cartridge code (cli/src/cart.c); cartflash has its own.
+extern "C" void sleep_ms(unsigned ms) { QThread::msleep(ms); }
+extern "C" uint64_t now_ms(void)
+{
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
 
 namespace {
 /** @brief Raise a protocol/transport failure without retrying an operation.
@@ -148,6 +157,8 @@ std::string SerialInterface::get_board_info()
     return identity.toStdString();
 }
 
+void SerialInterface::enter_bootloader() { send_command("BOOTLOAD"); }
+
 std::string SerialInterface::get_compile_time()
 {
     auto bytes = request("COMPTIME", 32);
@@ -156,6 +167,60 @@ std::string SerialInterface::get_compile_time()
     const auto match = QRegularExpression(QStringLiteral("([A-Za-z]{3}\\s+[0-9]+\\s+[0-9]{4}).*(\\d{2}:\\d{2}:\\d{2})")).match(text);
     return match.hasMatch() ? (match.captured(1) + ' ' + match.captured(2)).toStdString() : "Unknown";
 }
+
+link_t* SerialInterface::link()
+{
+    if (!port_ || !port_->isOpen()) fail(QStringLiteral("The reader is not connected."));
+    link_.base = { &Link::write, &Link::read, &Link::set_dtr, &Link::discard_input, &Link::close };
+    link_.owner = this;
+    return &link_.base;
+}
+
+int SerialInterface::Link::write(link_t* link, const uint8_t* data, size_t n)
+{
+    auto* self = reinterpret_cast<Link*>(link)->owner;
+    try {
+        const QByteArray bytes(reinterpret_cast<const char*>(data), qsizetype(n));
+        if (n == 8) qDebug().noquote() << "Command:" << bytes;
+        self->write_all(bytes);
+        return 0;
+    } catch (const std::exception& error) {
+        return cf_fail("%s", error.what());
+    }
+}
+
+size_t SerialInterface::Link::read(link_t* link, uint8_t* data, size_t n, unsigned timeout_ms)
+{
+    auto* self = reinterpret_cast<Link*>(link)->owner;
+    auto* port = self->port_.get();
+    size_t got = 0;
+    QElapsedTimer timer;
+    timer.start();
+    while (port && got < n) {
+        const auto count = port->read(reinterpret_cast<char*>(data) + got, qint64(n - got));
+        if (count < 0) break;
+        got += size_t(count);
+        if (got == n) break;
+        const int left = int(timeout_ms) - int(timer.elapsed());
+        if (left <= 0 || !port->waitForReadyRead(left)) break;
+    }
+    if (got != n) self->synchronized_ = false;
+    return got;
+}
+
+void SerialInterface::Link::set_dtr(link_t* link, int on)
+{
+    auto* self = reinterpret_cast<Link*>(link)->owner;
+    if (self->port_) self->port_->setDataTerminalReady(on != 0);
+}
+
+void SerialInterface::Link::discard_input(link_t* link)
+{
+    auto* self = reinterpret_cast<Link*>(link)->owner;
+    if (self->port_) self->port_->clear(QSerialPort::Input);
+}
+
+void SerialInterface::Link::close(link_t*) {} // The SerialInterface owns the port.
 
 QByteArray SerialInterface::read_header() { return request("READHDR0", 0x150); }
 QByteArray SerialInterface::read_sector(unsigned int sector_addr)
@@ -211,25 +276,4 @@ void SerialInterface::write_ram(const QByteArray& data, bool upper)
     send_command(data.size() == 2048 ? "RMWR2k00" : upper ? "RMWR4kB0" : "RMWR4kA0");
     write_all(data);
     check_status();
-}
-void SerialInterface::erase_sector(unsigned int addr)
-{
-    if (addr > 0x7000 || (addr & 0xfff)) fail(QStringLiteral("Invalid SST sector address."));
-    const auto response = request(QStringLiteral("ESST%1").arg(addr, 4, 16, QLatin1Char('0')).toLatin1(), 2);
-    check_status();
-    if (uint8_t(response[0]) == 0xff && uint8_t(response[1]) == 0xff)
-        fail(QStringLiteral("Flash sector erase failed. Check the cartridge and debug log."));
-}
-void SerialInterface::burn_block(unsigned int addr, const QByteArray& data)
-{
-    if (addr > 0x7f00 || (addr & 0xff) || data.size() != 256) fail(QStringLiteral("Invalid SST programming block."));
-    send_command(QStringLiteral("WRST%1").arg(addr, 4, 16, QLatin1Char('0')).toLatin1());
-    write_all(data);
-    if (firmware_.majorVersion() >= 3) check_status();
-    else QThread::msleep(100); // Legacy firmware has no completion response; final read-back is still mandatory.
-}
-uint16_t SerialInterface::get_chip_id()
-{
-    const auto id = request("DEVIDSST", 2);
-    return (uint16_t(uint8_t(id[0])) << 8) | uint8_t(id[1]);
 }

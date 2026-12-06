@@ -25,6 +25,7 @@
 #include <QSerialPort>
 #include <QString>
 #include <QVersionNumber>
+#include "cartflash.h"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -50,6 +51,12 @@ public:
      * Rejects the USB-only diagnostic firmware because cartridge commands are unavailable.
      */
     std::string get_board_info();
+    /** @brief Firmware version from the last get_board_info(), even when it then refused the reader.
+     * @return Version such as 3.2.0; null before identification.
+     */
+    QVersionNumber firmware_version() const { return firmware_; }
+    /** @brief Restart a firmware 3.2+ reader into its bootloader (BOOTLOAD); the port then goes away. */
+    void enter_bootloader();
     /** @brief Read the firmware's build timestamp.
      * @return Human-readable date/time, or "Unknown" if the fields cannot be parsed.
      */
@@ -82,29 +89,34 @@ public:
      * @param[in] upper Write at B000 instead of A000 for a 4096-byte payload.
      */
     void write_ram(const QByteArray& data, bool upper);
-    /** @brief Erase and check a 4096-byte SST sector.
-     * @param[in] addr Aligned byte address 0000..7000.
-     */
-    void erase_sector(unsigned int addr);
-    /** @brief Program one SST block and await completion on firmware 3+.
-     * @param[in] addr Aligned byte address 0000..7F00.
-     * @param[in] data Exactly 256 bytes. Callers must independently verify read-back.
-     */
-    void burn_block(unsigned int addr, const QByteArray& data);
-    /** @brief Read the SST manufacturer and model ID.
-     * @return Unsigned big-endian ID, such as BFB5.
-     */
-    uint16_t get_chip_id();
     /** @brief Control mapper RAM enable and board SRAM chip select.
      * @param[in] enable True to enable; false to disable both.
      */
     void set_ram(bool enable);
+
+    /** @brief Byte link to this open port for the shared cartridge code (cli/src/cart.c).
+     * @return Link owned by this object; valid while the port stays open, on this thread.
+     * Link failures become cf_error() text instead of exceptions, and a failed or short
+     * transfer marks the session unsynchronized like the other requests do.
+     */
+    link_t* link();
 
     /** @brief Report whether command framing remains known after a failure.
      * @return False after a partial transfer or bad echo; close instead of sending cleanup commands.
      */
     bool synchronized() const { return synchronized_; }
 private:
+    /** @brief The link_t that cart.c calls; base must stay its first member. */
+    struct Link {
+        link_t base;
+        SerialInterface* owner;
+        static int write(link_t* link, const uint8_t* data, size_t n);
+        static size_t read(link_t* link, uint8_t* data, size_t n, unsigned timeout_ms);
+        static void set_dtr(link_t* link, int on);
+        static void discard_input(link_t* link);
+        static void close(link_t* link);
+    };
+    Link link_{};
     bool synchronized_ = true;
     QString portname_;
     int baudrate_;

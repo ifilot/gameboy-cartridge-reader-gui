@@ -59,13 +59,14 @@ private:
     QComboBox* ports_;
     QComboBox* bundled_;
     QPushButton *refresh_, *connect_, *header_button_, *rom_button_, *save_button_, *restore_button_, *browse_rom_, *flash_button_, *cancel_;
-    QLabel *connection_, *connection_icon_, *reader_, *instruction_, *phase_, *flash_file_;
+    QLabel *connection_, *connection_icon_, *reader_, *instruction_, *phase_, *flash_file_, *flash_status_;
     std::array<QLabel*, 9> fields_{};
     std::array<QLabel*, 9> field_icons_{}; ///< Status marks beside cartridge fields; null for the title.
     QProgressBar* progress_;
     GameboyData cartridge_;
+    FlashCartridge flash_; ///< Writable cartridge from the latest detection; reset on disconnect.
     QByteArray header_, flash_data_;
-    QString port_, target_path_;
+    QString port_, target_path_, identity_;
     int baudrate_ = 115200;
     bool connected_ = false;
     QElapsedTimer elapsed_;
@@ -107,15 +108,21 @@ private:
     void backup(bool save);
     /** @brief Validate a save file and ask before overwriting cartridge RAM. */
     void restore_save();
-    /** @brief Load an exact 32 KiB file for the writable-cartridge panel. */
+    /** @brief Load a ROM of up to 512 KiB for the writable-cartridge panel. */
     void choose_flash_file();
-    /** @brief Ask before erasing/programming the selected writable cartridge. */
+    /** @brief Detect the inserted writable cartridge; confirm_flash() follows. */
     void flash_rom();
+    /** @brief After detection: check the ROM against the cartridge and ask before erasing it. */
+    void confirm_flash();
+    /** @brief Show the detected writable cartridge, or why none was found, in the flash panel. */
+    void show_flash();
     /** @brief Display failure details without allowing device text to become rich text.
      * @param[in] title Dialog title.
      * @param[in] message User-readable diagnostic.
      */
     void show_error(const QString& title, const QString& message);
+    /** @brief Help → Update reader firmware: release the reader, then run the firmware dialog. */
+    void update_firmware();
     /** @brief Show product identity, licensing, runtime/build details and support links. */
     void show_about();
     /** @brief Build support diagnostics for About and debug-log exports.

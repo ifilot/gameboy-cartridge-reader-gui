@@ -21,10 +21,41 @@
 #include "cartridgejob.h"
 #include "serial_interface.h"
 #include <QDebug>
+#include <QRegularExpression>
 #include <stdexcept>
 #include <utility>
 
-namespace { struct Cancelled {}; }
+namespace {
+struct Cancelled {};
+
+/** @brief cart.c's latest error as one line (its messages wrap for a terminal). */
+QString cart_error() { return QString::fromUtf8(cf_error()).replace(QRegularExpression(QStringLiteral("\\s*\\n\\s*")), QStringLiteral(" ")); }
+
+/** @brief Progress of one phase in 4 KiB blocks, fed by cart.c's poll hook. */
+struct Progress {
+    CartridgeJob* job;
+    QString phase;
+    int base = 0;   ///< Blocks before the current cart.c call.
+    int span = 0;   ///< Blocks that the current call covers.
+    int total = 0;  ///< Blocks in the whole phase.
+};
+
+/** @brief reader_t::poll: report progress; ask cart.c to stop when cancelled. */
+int poll_progress(void* context, unsigned done, unsigned total)
+{
+    auto* progress = static_cast<Progress*>(context);
+    emit progress->job->progress(progress->base + int(done * unsigned(progress->span) / (total ? total : 1)),
+                                 progress->total, progress->phase);
+    return progress->job->isInterruptionRequested() ? 1 : 0;
+}
+}
+
+QString FlashCartridge::summary() const
+{
+    if (!found()) return {};
+    return QStringLiteral("%1 · %2 · %3 KiB").arg(board == Board::Simple ? QStringLiteral("Simple") : QStringLiteral("ATF1502"),
+                                                  chip).arg(banks * 16);
+}
 
 CartridgeJob::CartridgeJob(CartridgeRequest request, QObject* parent)
     : QThread(parent), request_(std::move(request)) {}
@@ -32,6 +63,85 @@ CartridgeJob::CartridgeJob(CartridgeRequest request, QObject* parent)
 void CartridgeJob::check_cancelled()
 {
     if (isInterruptionRequested()) throw Cancelled{};
+}
+
+void CartridgeJob::check(int rc)
+{
+    if (rc == 0) return;
+    check_cancelled();
+    throw std::runtime_error(cart_error().toStdString());
+}
+
+bool CartridgeJob::detect_flash(SerialInterface& serial, reader_t& reader, cart_t& cart)
+{
+    flash_ = {};
+    if (reader_attach(&reader, serial.link(), "The reader", identity_.toLatin1().constData()) < 0 ||
+        cart_detect(&reader, &cart) < 0) {
+        if (!serial.synchronized()) throw std::runtime_error(cart_error().toStdString());
+        flash_.note = cart_error();
+        qInfo().noquote() << "No writable cartridge:" << flash_.note;
+        return false;
+    }
+    flash_.board = cart.kind == CART_ATF1502 ? FlashCartridge::Board::Atf1502 : FlashCartridge::Board::Simple;
+    flash_.chip = QString::fromLatin1(cart.chip);
+    flash_.banks = cart.banks;
+    qInfo().noquote() << "Writable cartridge:" << flash_.summary();
+    return true;
+}
+
+void CartridgeJob::write_flash(SerialInterface& serial)
+{
+    reader_t reader;
+    cart_t cart;
+    const auto& rom = request_.payload;
+    if (!detect_flash(serial, reader, cart))
+        throw std::runtime_error(QStringLiteral("No writable cartridge found: %1").arg(flash_.note).toStdString());
+    if (flash_.board != request_.flash.board || flash_.chip != request_.flash.chip)
+        throw std::runtime_error(QStringLiteral("The inserted cartridge (%1) is not the one confirmed for writing (%2). "
+            "Nothing was written.").arg(flash_.summary(), request_.flash.summary()).toStdString());
+    const unsigned int count = unsigned((rom.size() + BANK_SIZE - 1) / BANK_SIZE);
+    if (rom.isEmpty() || count > cart.banks)
+        throw std::runtime_error(QStringLiteral("The ROM is %1 KiB; this cartridge holds %2 KiB. Nothing was written.")
+            .arg((rom.size() + 1023) / 1024).arg(cart.banks * 16).toStdString());
+    QByteArray image = rom;
+    image.append(QByteArray(qsizetype(count * BANK_SIZE) - rom.size(), '\xff'));
+    const auto* data = reinterpret_cast<const uint8_t*>(image.constData());
+    const int blocks = int(count * BANK_SIZE / BLOCK_SIZE), per_bank = int(BANK_SIZE / BLOCK_SIZE);
+
+    Progress progress{this, tr("Erasing cartridge"), 0, 8, 8};
+    reader.poll = poll_progress;
+    reader.poll_ctx = &progress;
+    emit this->progress(0, 8, progress.phase);
+    check(cart_erase(&reader, &cart));
+    progress = {this, tr("Writing ROM"), 0, per_bank, blocks};
+    for (unsigned int bank = 0; bank < count; ++bank, progress.base += per_bank)
+        check(cart_program(&reader, &cart, bank, data + bank * BANK_SIZE));
+    progress = {this, tr("Verifying ROM"), 0, per_bank, blocks};
+    for (unsigned int bank = 0; bank < count; ++bank, progress.base += per_bank)
+        check(cart_verify(&reader, &cart, bank, data + bank * BANK_SIZE, 1));
+    emit this->progress(blocks, blocks, progress.phase);
+    if (cart.kind == CART_ATF1502) check(cart_select(&reader, 1)); // Leave it as a cold start does.
+}
+
+void CartridgeJob::read_flash(SerialInterface& serial)
+{
+    reader_t reader;
+    cart_t cart;
+    if (!detect_flash(serial, reader, cart) || flash_.board != FlashCartridge::Board::Atf1502)
+        throw std::runtime_error("The ATF1502 cartridge is no longer inserted. Read the header again.");
+    if (request_.rom_banks < 2 || request_.rom_banks > cart.banks)
+        throw std::runtime_error(QStringLiteral("The header declares %1 KiB, but this cartridge holds %2 KiB.")
+            .arg(request_.rom_banks * 16).arg(cart.banks * 16).toStdString());
+    const int per_bank = int(BANK_SIZE / BLOCK_SIZE);
+    Progress progress{this, tr("Reading ROM"), 0, per_bank, int(request_.rom_banks) * per_bank};
+    reader.poll = poll_progress;
+    reader.poll_ctx = &progress;
+    QByteArray bank_data(BANK_SIZE, '\0');
+    for (unsigned int bank = 0; bank < request_.rom_banks; ++bank, progress.base += per_bank) {
+        check(cart_read_bank(&reader, &cart, bank, reinterpret_cast<uint8_t*>(bank_data.data())));
+        data_ += bank_data;
+    }
+    check(cart_select(&reader, 1));
 }
 
 void CartridgeJob::run()
@@ -49,10 +159,24 @@ void CartridgeJob::run()
         case Task::Connect:
             build_time_ = QString::fromStdString(serial.get_compile_time());
             break;
-        case Task::Header:
+        case Task::Header: {
             data_ = serial.read_header();
+            reader_t reader;
+            cart_t cart;
+            detect_flash(serial, reader, cart); // Any cartridge; only flash commands on AUDIO.
             break;
+        }
+        case Task::DetectFlash: {
+            reader_t reader;
+            cart_t cart;
+            detect_flash(serial, reader, cart);
+            break;
+        }
         case Task::BackupRom: {
+            if (request_.flash.board == FlashCartridge::Board::Atf1502) {
+                read_flash(serial);
+                break;
+            }
             if (request_.rom_banks < 2 || request_.rom_banks > 512)
                 throw std::runtime_error("Invalid ROM bank count.");
             const unsigned int limit = request_.mapper == 0 ? 2 : request_.mapper == 2 ? 16 : request_.mapper == 5 ? 512 : 128;
@@ -104,27 +228,9 @@ void CartridgeJob::run()
             ram_enabled = false;
             break;
         }
-        case Task::FlashRom: {
-            if (request_.payload.size() != 32768) throw std::runtime_error("Flash ROM must be exactly 32768 bytes.");
-            const auto id = serial.get_chip_id();
-            if (id != 0xbfb5 && id != 0xbfb6 && id != 0xbfb7)
-                throw std::runtime_error(QStringLiteral("Unsupported flash chip ID: %1. Insert an SST39SF0x0 writable cartridge.")
-                                         .arg(id, 4, 16, QLatin1Char('0')).toStdString());
-            for (unsigned int page = 0; page < 128; ++page) {
-                check_cancelled();
-                if (!(page & 15)) serial.erase_sector(page * 256);
-                serial.burn_block(page * 256, request_.payload.mid(page * 256, 256));
-                emit progress(int(page + 1), 128, tr("Writing ROM"));
-            }
-            for (unsigned int sector = 0; sector < 8; ++sector) {
-                check_cancelled();
-                const auto block = serial.read_sector(sector);
-                if (block != request_.payload.mid(sector * 4096, 4096))
-                    throw std::runtime_error(QStringLiteral("ROM verification failed in sector %1.").arg(sector).toStdString());
-                emit progress(int(sector + 1), 8, tr("Verifying ROM"));
-            }
+        case Task::FlashRom:
+            write_flash(serial);
             break;
-        }
         }
         check_cancelled();
     } catch (const Cancelled&) {

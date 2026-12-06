@@ -25,7 +25,7 @@ For a portable Windows build, open **MSYS2 MINGW64** and install matching tools:
 pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake \
     mingw-w64-x86_64-ninja mingw-w64-x86_64-qt6-base \
     mingw-w64-x86_64-qt6-serialport mingw-w64-x86_64-python
-cd /d/PROGRAMMING/KiCAD/gameboy-cartridge-reader
+cd gameboy-cartridge-reader-gui   # the repository root
 bash gui/tools/build-windows.sh
 ```
 
@@ -49,11 +49,24 @@ Installer Framework is located through PATH. Release artifacts remain
 3. Back up the ROM or save. ROM checksum validation follows a complete dump.
    Save restoration requires an exact-length file and reads back the restored
    data. Files are committed atomically; failed writes are reported.
-4. Use **Writable cartridge** for exact 32 KiB ROM images or bundled homebrew.
-   Writing asks before erasing and verifies every ROM byte afterwards.
+4. Use **Flash cartridge** for a ROM file or bundled homebrew. Reading the
+   header shows which writable cartridge is inserted (the simple 32 KiB one,
+   or the ATF1502 one with its chip and size). **Write and verify ROM…**
+   detects it again, refuses a ROM larger than the cartridge, names the
+   cartridge and any header concern when it asks before erasing, and verifies
+   every ROM byte afterwards. Detection and writing use `cartflash`'s
+   cartridge code (`cli/src/cart.c`); see the main README.
 5. **Cancel** stops at a block boundary. Cancelled/failed writes may leave
    partial cartridge contents. Closing is blocked while a job runs; forced
    application shutdown joins the interrupted worker.
+6. **Help → Update reader firmware…** disconnects from the reader, lists the
+   firmware releases for this protocol (GitHub API, Qt Network) or takes a
+   local `.hex`, and writes it through the Caterina bootloader
+   (`src/firmwareupdate.cpp`, AVR109 at 57600 baud). Firmware 3.2.0+ is asked
+   to restart with `BOOTLOAD`; otherwise the dialog asks for the reset button
+   and waits for the bootloader port (USB 2341:0036 without a serial number).
+   Pages are written and verified with page 0 last, and the restarted reader's
+   identity is shown. Cancel works until the bootloader starts erasing.
 
 Game Boy Camera photos remain available through **File → Open Game Boy Camera
 save…**. This requires a complete 128 KiB save; export honors **No** when asked
@@ -134,7 +147,12 @@ controls, About diagnostics, metadata bounds/counts, malformed camera saves,
 worker failure reporting, connection/header action transitions, fragmented and
 coalesced serial frames, response deadlines, wrong echoes, diagnostic firmware,
 MBC register writes, firmware failure status, complete ROM programming/read-back,
-save restore/read-back failure, and cancellation. Linux uses a pseudo-terminal
+save restore/read-back failure, and cancellation. The firmware updater's tests
+cover HEX checking (checksums, end record, size limit, vectors, identity), the
+release-list filter, the dialog with local release files, and, against a
+simulated Caterina bootloader, the `BOOTLOAD` and reset-button paths, a wrong
+chip signature, a verify failure that leaves page 0 erased, and cancelling.
+Set `GBCR_FIRMWARE_HEX` to a real firmware build to check it as well. Linux uses a pseudo-terminal
 reader emulator with the real QSerialPort implementation. Windows runs the
 portable GUI/core tests; PTY tests are Linux-only.
 

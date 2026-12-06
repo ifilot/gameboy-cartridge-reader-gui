@@ -22,6 +22,7 @@
 #include "applicationlog.h"
 #include "logwindow.h"
 #include "gameboycamera.h"
+#include "firmwaredialog.h"
 #include "config.h"
 #include "uistyle.h"
 
@@ -82,6 +83,22 @@ QByteArray read_file(const QString& path, qsizetype expected_size)
     if (file.error() != QFileDevice::NoError) throw std::runtime_error(file.errorString().toStdString());
     return bytes;
 }
+/** @brief Read a ROM for the writable cartridges, before any hardware work.
+ * @param[in] path Local file or Qt resource path.
+ * @return 1 byte to 512 KiB; the cartridge's own size is checked once it is detected.
+ */
+QByteArray read_rom(const QString& path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) throw std::runtime_error(file.errorString().toStdString());
+    if (file.size() < 1 || file.size() > qint64(MAX_BANKS * BANK_SIZE))
+        throw std::runtime_error("A ROM for the writable cartridges has 1 byte to 512 KiB.");
+    const auto bytes = file.readAll();
+    if (file.error() != QFileDevice::NoError) throw std::runtime_error(file.errorString().toStdString());
+    return bytes;
+}
+/** @brief Size for people: whole KiB, rounded up. */
+QString kib(qsizetype bytes) { return QStringLiteral("%1 KiB").arg((bytes + 1023) / 1024); }
 /** @brief Replace a backup atomically; throw if writing or commit fails.
  * @param[in] path User-selected destination.
  * @param[in] data Complete backup data.
@@ -114,6 +131,7 @@ MainWindow::MainWindow(ApplicationLog& log, QWidget* parent) : QMainWindow(paren
     log_window_ = new LogWindow(log_, this);
     build_interface();
     clear_header();
+    show_flash();
     scan_ports();
     qInfo().noquote() << diagnostics();
 }
@@ -149,6 +167,10 @@ void MainWindow::build_interface()
     auto* logs = help->addAction(ui::icon(Glyph::Terminal), tr("Debug log…"));
     logs->setShortcut(Qt::Key_F2);
     connect(logs, &QAction::triggered, this, [this] { log_window_->show(); log_window_->raise(); log_window_->activateWindow(); });
+    auto* firmware = help->addAction(ui::icon(Glyph::Chip), tr("Update reader firmware…"));
+    firmware->setObjectName("firmwareAction");
+    connect(firmware, &QAction::triggered, this, &MainWindow::update_firmware);
+    help->addSeparator();
     auto* about = help->addAction(ui::icon(Glyph::Info), tr("About GBCR…"));
     about->setObjectName("aboutAction");
     connect(about, &QAction::triggered, this, &MainWindow::show_about);
@@ -295,10 +317,11 @@ void MainWindow::build_interface()
     cartridge_image->setPixmap(ui::cartridge_art(QSize(112, 126), devicePixelRatioF()));
     cartridge_image->setAlignment(Qt::AlignCenter);
     flash_box->body()->addWidget(cartridge_image);
-    auto* chip = new QLabel(tr("SST39SF0x0 · 32 KiB"));
-    chip->setAlignment(Qt::AlignCenter);
-    ui::mute(chip, true);
-    flash_box->body()->addWidget(chip);
+    flash_status_ = new QLabel; flash_status_->setObjectName("flashCartridge");
+    flash_status_->setTextFormat(Qt::PlainText);
+    flash_status_->setAlignment(Qt::AlignCenter);
+    ui::mute(flash_status_, true);
+    flash_box->body()->addWidget(flash_status_);
     flash_box->body()->addSpacing(4);
     bundled_ = new QComboBox;
     bundled_->setObjectName("bundledRoms");
@@ -316,7 +339,7 @@ void MainWindow::build_interface()
     flash_box->body()->addStretch();
     flash_button_ = new QPushButton(tr("Write and verify ROM…")); flash_button_->setObjectName("flashRom");
     tall(flash_button_, Glyph::Bolt);
-    flash_button_->setToolTip(tr("Erase the cartridge, write the selected ROM, and verify every byte."));
+    flash_button_->setToolTip(tr("Detect the writable cartridge, erase it, write the selected ROM, and verify every byte."));
     flash_box->body()->addWidget(flash_button_);
     columns->addWidget(flash_box, 3);
     connect(browse_rom_, &QPushButton::clicked, this, &MainWindow::choose_flash_file);
@@ -324,8 +347,8 @@ void MainWindow::build_interface()
         if (index == 0) { flash_data_.clear(); flash_file_->clear(); }
         else {
             try {
-                flash_data_ = read_file(bundled_->currentData().toString(), 32768);
-                flash_file_->setText(tr("%1 · %2 bytes").arg(bundled_->currentText()).arg(flash_data_.size()));
+                flash_data_ = read_rom(bundled_->currentData().toString());
+                flash_file_->setText(tr("%1 · %2").arg(bundled_->currentText(), kib(flash_data_.size())));
             } catch (const std::exception& error) { flash_data_.clear(); show_error(tr("Could not load ROM"), QString::fromUtf8(error.what())); }
         }
         update_actions();
@@ -416,10 +439,10 @@ void MainWindow::update_actions()
     connect_->setText(connected_ ? tr("Disconnect") : tr("Connect"));
     connect_->setIcon(ui::icon(connected_ ? ui::Glyph::Unplug : ui::Glyph::Plug));
     header_button_->setEnabled(connected_ && !busy);
-    rom_button_->setEnabled(connected_ && !busy && mapper);
+    rom_button_->setEnabled(connected_ && !busy && (mapper || (identified && flash_.board == FlashCartridge::Board::Atf1502)));
     save_button_->setEnabled(connected_ && !busy && ram);
     restore_button_->setEnabled(connected_ && !busy && ram);
-    const bool rom_selected = flash_data_.size() == 32768;
+    const bool rom_selected = !flash_data_.isEmpty();
     flash_button_->setEnabled(connected_ && !busy && rom_selected);
     flash_file_->setVisible(rom_selected);
     instruction_->setVisible(!instruction_->text().isEmpty());
@@ -432,6 +455,7 @@ void MainWindow::toggle_connection()
 {
     if (connected_) {
         connected_ = false; clear_header();
+        flash_ = {}; show_flash();
         set_connection(tr("Not connected"), false);
         reader_->setText(tr("Select a reader and connect."));
         update_actions(); return;
@@ -448,6 +472,7 @@ void MainWindow::start_job(Task task)
     if (task == Task::Header) clear_header();
     CartridgeRequest request;
     request.task = task; request.port = port_; request.baudrate = baudrate_;
+    request.flash = flash_;
     if (header_.size() == 0x150) {
         request.mapper = cartridge_.get_mapper_id();
         request.rom_banks = cartridge_.get_nr_banks(uint8_t(header_[0x148]));
@@ -459,7 +484,8 @@ void MainWindow::start_job(Task task)
     job_ = new CartridgeJob(std::move(request), this);
     elapsed_.start();
     progress_->setRange(0, 0);
-    phase_->setText(task == Task::Connect ? tr("Connecting to reader…") : tr("Starting operation…"));
+    phase_->setText(task == Task::Connect ? tr("Connecting to reader…") : task == Task::DetectFlash ? tr("Detecting the cartridge…")
+        : tr("Starting operation…"));
     connect(job_, &CartridgeJob::progress, this, [this](int done, int total, const QString& phase) {
         progress_->setRange(0, total); progress_->setValue(done);
         const auto seconds = elapsed_.elapsed() / 1000.0;
@@ -481,10 +507,12 @@ void MainWindow::finish_job()
     const auto bytes = finished->data();
     const auto identity = finished->identity();
     const auto build = finished->build_time();
+    const auto flash = finished->flash();
     finished->deleteLater();
     if (task_ == Task::FlashRom) clear_header();
     if (!error.isEmpty()) {
         connected_ = false; clear_header();
+        flash_ = {}; show_flash();
         set_connection(tr("Connection needs attention"), false, true);
         reader_->setText(tr("Check the reader, then reconnect. Details are available in the debug log (F2)."));
         phase_->setText(tr("Operation failed")); progress_->setValue(0);
@@ -499,6 +527,7 @@ void MainWindow::finish_job()
             switch (task_) {
             case Task::Connect:
                 connected_ = true;
+                identity_ = identity;
                 set_connection(tr("Connected · %1").arg(port_), true);
                 reader_->setText(tr("%1 · firmware built %2").arg(identity, build));
                 instruction_->setText(tr("Insert a cartridge, then choose Read header."));
@@ -506,6 +535,7 @@ void MainWindow::finish_job()
                 qInfo().noquote() << "Connected to" << port_ << identity << "Firmware build:" << build;
                 break;
             case Task::Header:
+                flash_ = flash; show_flash();
                 header_ = bytes;
                 display_header();
                 phase_->setText(tr("Cartridge information read in %1 s").arg(elapsed_.elapsed() / 1000.0, 0, 'f', 2));
@@ -531,7 +561,15 @@ void MainWindow::finish_job()
                 statusBar()->showMessage(tr("Saved %1").arg(target_path_));
                 break;
             case Task::RestoreSave: phase_->setText(tr("Save restored and read-back verified")); break;
-            case Task::FlashRom: phase_->setText(tr("ROM written and verified · all 32,768 bytes match")); break;
+            case Task::DetectFlash:
+                flash_ = flash; show_flash();
+                phase_->setText(flash_.found() ? tr("Found %1").arg(flash_.summary()) : tr("No writable cartridge found"));
+                QMetaObject::invokeMethod(this, &MainWindow::confirm_flash, Qt::QueuedConnection);
+                break;
+            case Task::FlashRom:
+                flash_ = flash; show_flash();
+                phase_->setText(tr("ROM written and verified · %1 on the %2 cartridge").arg(kib(flash_data_.size()), flash_.summary()));
+                break;
             }
             qInfo().noquote() << phase_->text();
         } catch (const std::exception& exception) {
@@ -599,24 +637,80 @@ void MainWindow::restore_save()
 
 void MainWindow::choose_flash_file()
 {
-    const auto path = QFileDialog::getOpenFileName(this, tr("Choose 32 KiB ROM"), {}, tr("ROM files (*.gb *.gbc *.bin)"));
+    const auto path = QFileDialog::getOpenFileName(this, tr("Choose ROM"), {}, tr("ROM files (*.gb *.gbc *.bin)"));
     if (path.isEmpty()) return;
     try {
-        const auto bytes = read_file(path, 32768);
-        if (bytes.size() != 32768) throw std::runtime_error("The writable cartridge requires exactly 32768 bytes.");
+        const auto bytes = read_rom(path);
         bundled_->setCurrentIndex(0);
         flash_data_ = bytes;
-        flash_file_->setText(tr("%1 · 32 KiB").arg(QFileInfo(path).fileName()));
+        flash_file_->setText(tr("%1 · %2").arg(QFileInfo(path).fileName(), kib(bytes.size())));
     } catch (const std::exception& error) { show_error(tr("Could not load ROM"), QString::fromUtf8(error.what())); }
     update_actions();
 }
 
 void MainWindow::flash_rom()
 {
-    if (QMessageBox::warning(this, tr("Erase and write cartridge?"),
-        tr("Write %1 to the writable cartridge on %2?\n\nThe existing ROM will be erased. Insert an SST39SF0x0 cartridge before continuing.")
-        .arg(flash_file_->text(), port_), QMessageBox::Cancel | QMessageBox::Yes, QMessageBox::Cancel) != QMessageBox::Yes) return;
-    start_job(Task::FlashRom);
+    start_job(Task::DetectFlash); // The cartridge may have been swapped since the header was read.
+}
+
+void MainWindow::confirm_flash()
+{
+    if (job_ || !connected_ || flash_data_.isEmpty()) return;
+    if (!flash_.found()) {
+        show_error(tr("No writable cartridge found"), tr("Insert the simple or the ATF1502 writable cartridge.\n\n%1").arg(flash_.note));
+        return;
+    }
+    const bool atf = flash_.board == FlashCartridge::Board::Atf1502;
+    const auto board = atf ? tr("ATF1502") : tr("simple");
+    if (flash_data_.size() > qsizetype(flash_.banks * BANK_SIZE)) {
+        show_error(tr("ROM too large for this cartridge"), tr("%1 does not fit: the %2 cartridge holds %3.")
+            .arg(flash_file_->text(), board, kib(flash_.banks * BANK_SIZE)));
+        return;
+    }
+    const cart_t cart{ atf ? CART_ATF1502 : CART_SIMPLE, atf ? "ATF1502" : "simple", "", flash_.banks };
+    const char* warning = cart_rom_warning(&cart, reinterpret_cast<const uint8_t*>(flash_data_.constData()), size_t(flash_data_.size()));
+    auto text = tr("Write %1 to the %2 cartridge (%3)?\n\nThe whole cartridge is erased first; every byte is verified afterwards.")
+        .arg(flash_file_->text(), board, flash_.summary());
+    if (warning) text += tr("\n\nNote: %1.").arg(QString::fromUtf8(warning));
+    QMessageBox box(QMessageBox::Warning, tr("Erase and write cartridge?"), text, QMessageBox::Cancel | QMessageBox::Yes, this);
+    box.setObjectName("confirmFlash");
+    box.setTextFormat(Qt::PlainText);
+    box.setDefaultButton(QMessageBox::Cancel);
+    if (box.exec() == QMessageBox::Yes) start_job(Task::FlashRom);
+}
+
+void MainWindow::show_flash()
+{
+    if (flash_.found()) {
+        flash_status_->setText(flash_.summary());
+        flash_status_->setToolTip(tr("Detected writable cartridge"));
+    } else if (flash_.note.isEmpty()) {
+        flash_status_->setText(tr("Cartridge not detected yet"));
+        flash_status_->setToolTip(tr("Read the header, or write a ROM, to detect the simple or the ATF1502 cartridge."));
+    } else {
+        flash_status_->setText(tr("No writable cartridge"));
+        flash_status_->setToolTip(flash_.note);
+    }
+}
+
+void MainWindow::update_firmware()
+{
+    if (job_) {
+        statusBar()->showMessage(tr("Wait for the current operation to finish before updating the firmware."), 6000);
+        return;
+    }
+    // The update needs the reader's port for itself: release it like Disconnect does.
+    const auto port = connected_ ? port_ : ports_->currentData().toString();
+    const int baudrate = connected_ ? baudrate_ : ports_->currentData(Qt::UserRole + 1).toInt();
+    const auto identity = connected_ ? identity_ : QString();
+    if (connected_) toggle_connection();
+    FirmwareDialog dialog(port, baudrate ? baudrate : 115200, identity, this);
+    dialog.exec();
+    scan_ports();
+    if (dialog.updated()) {
+        reader_->setText(tr("Firmware updated. Connect to the reader again."));
+        phase_->setText(tr("Reader firmware updated"));
+    }
 }
 
 void MainWindow::show_error(const QString& title, const QString& message)

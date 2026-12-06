@@ -1,4 +1,4 @@
-# cartflash: command-line flasher for the ATF1502AS flash cartridge.
+# cartflash: command-line flasher for the writable cartridges (simple and ATF1502).
 # Plain C11; builds with GCC or Clang on Linux and with MSVC or MinGW on
 # Windows. The version is PROGRAM_VERSION in ../gui/src/config.h, shared
 # with the GUI.

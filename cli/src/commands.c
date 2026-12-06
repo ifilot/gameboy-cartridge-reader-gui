@@ -14,14 +14,15 @@
 static const char usage_text[] =
     "usage: cartflash [--port PORT] COMMAND [ARGUMENTS]\n"
     "\n"
-    "Flash the ATF1502AS + SST39SF0x0 cartridge with the Game Boy Cartridge\n"
-    "Reader (GBCR, firmware 3.x).\n"
+    "Flash the writable cartridges with the Game Boy Cartridge Reader (GBCR,\n"
+    "firmware 3.x): the simple SST39SF010 cartridge (32 KiB) and the ATF1502\n"
+    "cartridge (SST39SF010/020/040, up to 512 KiB). The cartridge is detected.\n"
     "\n"
     "commands:\n"
-    "  info                 show the reader, the flash and the ROM header\n"
-    "  flash ROM            erase the chip, program a ROM and verify it\n"
+    "  info                 show the reader, the cartridge and the ROM header\n"
+    "  flash ROM            erase the cartridge, program a ROM and verify it\n"
     "  verify ROM           compare the cartridge with a ROM\n"
-    "  read OUT [--banks N] dump the cartridge (default: the whole chip)\n"
+    "  read OUT [--banks N] dump the cartridge (default: all of it)\n"
     "  watch                show live which data lines the cartridge drives\n"
     "\n"
     "options:\n"
@@ -44,7 +45,7 @@ static void progress(const char *fmt, ...)
 }
 
 /* The ROM, padded with 0xFF to whole banks: *count banks. */
-static uint8_t *load(const char *path, unsigned max_banks, unsigned *count)
+static uint8_t *load(const char *path, const cart_t *cart, unsigned *count)
 {
     FILE *f = fopen(path, "rb");
     uint8_t *rom;
@@ -59,9 +60,10 @@ static uint8_t *load(const char *path, unsigned max_banks, unsigned *count)
         cf_fail("%s: cannot read", path);
         return NULL;
     }
-    if ((unsigned long)size > (unsigned long)max_banks * BANK_SIZE) {
+    if ((unsigned long)size > (unsigned long)cart->banks * BANK_SIZE) {
         fclose(f);
-        cf_fail("%s: %ld KiB does not fit in %u KiB", path, size / 1024, max_banks * 16);
+        cf_fail("%s: %ld KiB does not fit in %u KiB, the size of this %s cartridge", path,
+                size / 1024, cart->banks * 16, cart->board);
         return NULL;
     }
     *count = (unsigned)((size + BANK_SIZE - 1) / BANK_SIZE);
@@ -82,14 +84,14 @@ static uint8_t *load(const char *path, unsigned max_banks, unsigned *count)
     return rom;
 }
 
-static int do_info(reader_t *r)
+static int do_info(reader_t *r, const cart_t *cart)
 {
     static uint8_t bank0[BANK_SIZE];
     const uint8_t *header = bank0 + 0x100;
     char title[17];
     unsigned i;
 
-    if (cart_read_bank(r, 0, bank0) < 0)
+    if (cart_read_bank(r, cart, 0, bank0) < 0)
         return -1;
     for (i = 0; i < 16 && header[0x34 + i]; i++) {
         uint8_t c = header[0x34 + i];
@@ -100,26 +102,37 @@ static int do_info(reader_t *r)
     return 0;
 }
 
-static int do_flash(reader_t *r, const char *path, unsigned banks)
+/* A ROM that may not run as intended still gets written: say why. */
+static void warn_header(const cart_t *cart, const uint8_t *rom, size_t size)
+{
+    const char *why = cart_rom_warning(cart, rom, size);
+    if (why) {
+        fflush(stdout);
+        fprintf(stderr, "warning: %s\n", why);
+    }
+}
+
+static int do_flash(reader_t *r, const cart_t *cart, const char *path)
 {
     unsigned count, b;
     uint64_t start = now_ms();
-    uint8_t *rom = load(path, banks, &count);
+    uint8_t *rom = load(path, cart, &count);
     int rc = -1;
 
     if (!rom)
         return -1;
+    warn_header(cart, rom, (size_t)count * BANK_SIZE);
     progress("erasing");
-    if (cart_chip_erase(r) < 0)
+    if (cart_erase(r, cart) < 0)
         goto done;
     for (b = 0; b < count; b++) {
         const uint8_t *data = rom + (size_t)b * BANK_SIZE;
         progress("bank %2u/%u: programming%s", b, count - 1,
-                 cart_slow_bank(r, b) ? " (byte by byte)" : "");
-        if (cart_program(r, b, data) < 0)
+                 cart_slow_bank(r, cart, b) ? " (byte by byte)" : "");
+        if (cart_program(r, cart, b, data) < 0)
             goto done;
         progress("bank %2u/%u: verifying", b, count - 1);
-        if (cart_verify(r, b, data, 1) < 0)
+        if (cart_verify(r, cart, b, data, 1) < 0)
             goto done;
     }
     progress("%s: %u KiB written and verified in %u s", path, count * 16,
@@ -131,17 +144,17 @@ done:
     return rc;
 }
 
-static int do_verify(reader_t *r, const char *path, unsigned banks)
+static int do_verify(reader_t *r, const cart_t *cart, const char *path)
 {
     unsigned count, b;
-    uint8_t *rom = load(path, banks, &count);
+    uint8_t *rom = load(path, cart, &count);
     int rc = 0;
 
     if (!rom)
         return -1;
     for (b = 0; b < count && rc == 0; b++) {
         progress("bank %2u/%u: verifying", b, count - 1);
-        rc = cart_verify(r, b, rom + (size_t)b * BANK_SIZE, 0);
+        rc = cart_verify(r, cart, b, rom + (size_t)b * BANK_SIZE, 0);
     }
     free(rom);
     if (rc == 0) {
@@ -151,7 +164,7 @@ static int do_verify(reader_t *r, const char *path, unsigned banks)
     return rc;
 }
 
-static int do_read(reader_t *r, const char *path, unsigned count)
+static int do_read(reader_t *r, const cart_t *cart, const char *path, unsigned count)
 {
     static uint8_t data[BANK_SIZE];
     FILE *f = fopen(path, "wb");
@@ -161,7 +174,7 @@ static int do_read(reader_t *r, const char *path, unsigned count)
         return cf_fail("%s: cannot create", path);
     for (b = 0; b < count; b++) {
         progress("bank %2u/%u: reading", b, count - 1);
-        if (cart_read_bank(r, b, data) < 0) {
+        if (cart_read_bank(r, cart, b, data) < 0) {
             fclose(f);
             return -1;
         }
@@ -226,10 +239,11 @@ static int usage_error(const char *what)
 
 int cartflash_main(int argc, char **argv)
 {
-    const char *port = NULL, *cmd = NULL, *arg = NULL, *chip;
+    const char *port = NULL, *cmd = NULL, *arg = NULL;
     char found[256];
-    unsigned banks, read_banks = 0;
+    unsigned read_banks = 0;
     reader_t reader;
+    cart_t cart;
     link_t *link;
     int i, rc;
 
@@ -290,17 +304,18 @@ int cartflash_main(int argc, char **argv)
     rc = reader_open(&reader, link, port);
     if (rc == 0 && strcmp(cmd, "watch") == 0) {
         rc = do_watch(&reader);
-    } else if (rc == 0 && (rc = cart_probe(&reader, &chip, &banks)) == 0) {
-        printf("%s: %s, %s, %u banks of 16 KiB\n", port, reader.version, chip, banks);
+    } else if (rc == 0 && (rc = cart_detect(&reader, &cart)) == 0) {
+        printf("%s: %s, %s cartridge, %s, %u KiB (%u banks of 16 KiB)\n", port,
+               reader.version, cart.board, cart.chip, cart.banks * 16, cart.banks);
         fflush(stdout);
         if (strcmp(cmd, "info") == 0)
-            rc = do_info(&reader);
+            rc = do_info(&reader, &cart);
         else if (strcmp(cmd, "flash") == 0)
-            rc = do_flash(&reader, arg, banks);
+            rc = do_flash(&reader, &cart, arg);
         else if (strcmp(cmd, "verify") == 0)
-            rc = do_verify(&reader, arg, banks);
+            rc = do_verify(&reader, &cart, arg);
         else
-            rc = do_read(&reader, arg, read_banks ? read_banks : banks);
+            rc = do_read(&reader, &cart, arg, read_banks ? read_banks : cart.banks);
     }
     link->close(link);
     if (rc == 0)
