@@ -15,16 +15,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check versions (GUI, CLI, changelog and tag)
+      - name: Check the version (config.h, changelog and tag)
         run: |
-          gui=$(sed -n 's/^#define PROGRAM_VERSION "\(.*\)"/\1/p' gui/src/config.h)
-          cli=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' cli/cartflash.py)
-          echo "GUI ${gui}, CLI ${cli}"
-          test -n "${gui}" && test "${gui}" = "${cli}"
-          grep -q "^## \[${gui}\]" CHANGELOG.md
+          version=$(sed -n 's/^#define PROGRAM_VERSION "\(.*\)"/\1/p' gui/src/config.h)
+          echo "version ${version}"
+          test -n "${version}"
+          grep -q "^## \[${version}\]" CHANGELOG.md
           if [ "${GITHUB_REF_TYPE}" = tag ]; then
-            test "${GITHUB_REF_NAME}" = "v${gui}"
-            grep -q "^## \[${gui}\] - [0-9]" CHANGELOG.md   # dated, not "unreleased"
+            test "${GITHUB_REF_NAME}" = "v${version}"
+            grep -q "^## \[${version}\] - [0-9]" CHANGELOG.md   # dated, not "unreleased"
           fi
       - name: Install Qt 6
         run: sudo apt-get update && sudo apt-get install -y qt6-base-dev libqt6serialport6-dev ninja-build
@@ -32,6 +31,12 @@ jobs:
         run: cmake -S gui -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON && cmake --build build --parallel 4
       - name: Test GUI and simulated serial reader
         run: ctest --test-dir build --output-on-failure
+      - name: Build and test cartflash (with sanitizers)
+        run: |
+          cmake -S cli -B build-cli -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+                -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build-cli
+          ctest --test-dir build-cli --output-on-failure
 
   windows:
     runs-on: windows-latest
@@ -49,6 +54,11 @@ jobs:
       - run: cmake --build build --config Release --parallel 4
       - name: Test GUI
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: Build and test cartflash
+        run: |
+          cmake -S cli -B build-cli
+          cmake --build build-cli --config Release
+          ctest --test-dir build-cli -C Release --output-on-failure
       - name: Prepare Windows distribution
         shell: pwsh
         run: |
@@ -58,6 +68,7 @@ jobs:
           windeployqt --release --no-translations --dir $data "$data/gbcr.exe"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item gui/img/logo.ico $data
+          Copy-Item build-cli/Release/cartflash.exe $data
           Compress-Archive -Path "$data/*" -DestinationPath build/gbcr-win64.zip
       - uses: actions/setup-python@v5
         with:

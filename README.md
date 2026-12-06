@@ -16,7 +16,7 @@ The writable cartridges are in
 | Folder | Contents |
 |---|---|
 | [gui/](gui/) | Qt 6 application: read ROMs, back up and restore saves, flash writable cartridges, Game Boy Camera photos |
-| [cli/](cli/) | `cartflash.py`: flash, verify and dump the ATF1502AS + SST39SF0x0 flash cartridge |
+| [cli/](cli/) | `cartflash` (C, Windows and Linux): flash, verify and dump the ATF1502AS + SST39SF0x0 flash cartridge |
 
 > [!IMPORTANT]
 > Please be aware of copyright laws regarding Gameboy and Gameboy Color games.
@@ -45,33 +45,47 @@ These games come with the GUI and can be flashed to a writable cartridge:
 * [Quartet](https://makrill.itch.io/quartet)
 * [Flappybird](https://github.com/pashutk/flappybird-gameboy)
 
-## Command line: cartflash.py
+## Command line: cartflash
 
-`cartflash.py` flashes the ATF1502AS-based flash cartridge (up to 512 KiB,
-32 banks). It needs Python 3 with pyserial.
+`cartflash` flashes the ATF1502AS-based flash cartridge (up to 512 KiB,
+32 banks). It is plain C11 for Windows and Linux, without dependencies; the
+Windows release ships `cartflash.exe` next to the GUI.
 
 ```sh
-python cli/cartflash.py info                 # reader firmware, flash chip, ROM header
-python cli/cartflash.py flash testrom.gb     # erase, program and verify
-python cli/cartflash.py verify testrom.gb
-python cli/cartflash.py read dump.gb --banks 32
-python cli/cartflash.py watch                # live view of the data lines, for repairs
+cartflash info                       # reader firmware, flash chip, ROM header
+cartflash flash testrom.gb           # erase, program and verify
+cartflash verify testrom.gb
+cartflash read dump.gb --banks 32
+cartflash watch                      # live view of the data lines, for repairs
 ```
 
-Without `--port` it finds the reader by its USB ID (2341:0036) and checks
-that it answers as a GBCR. Under WSL, run it with the Windows Python
-(`python.exe`) so that it can open the COM port.
+Without `--port` it finds the reader by its USB ID (2341:0036): through
+SetupAPI on Windows, through `/sys/class/tty` on Linux (`/dev/ttyACM0`; your
+user needs access to it, usually through the `dialout` group). Under WSL,
+use the Windows build: COM ports are not visible in WSL.
 
 Reader firmware 3.1.0 or later writes even banks with the banked flash command
-`WB` (512 KiB in about 45 s); older firmware needs six bus writes per byte
+`WB` (512 KiB in about 45 s); firmware 3.0 needs six bus writes per byte
 (about 4 minutes).
+
+### Building
+
+```sh
+cmake -S cli -B build-cli
+cmake --build build-cli --config Release
+ctest --test-dir build-cli -C Release      # against a simulated reader
+```
+
+This works with GCC or Clang on Linux and with MSVC or MinGW on Windows. The
+tests run every command against an in-memory reader that simulates the
+firmware, the CPLD mapper and the flash; on Linux a second test drives the
+serial code through a pseudo-terminal.
 
 ## Versions
 
-The GUI and `cartflash.py` are released together under one
+The GUI and `cartflash` are released together under one
 [semantic version](https://semver.org/) (`PROGRAM_VERSION` in
-[gui/src/config.h](gui/src/config.h) and `__version__` in
-[cli/cartflash.py](cli/cartflash.py); CI checks that they agree), tagged
+[gui/src/config.h](gui/src/config.h), which both include), tagged
 `vX.Y.Z`. [CHANGELOG.md](CHANGELOG.md) lists the changes and the reader
 firmware each release needs.
 
