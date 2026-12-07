@@ -14,7 +14,7 @@ and the project uses [semantic versioning](https://semver.org/). The GUI and
 Each release lists the reader firmware it needs; see the firmware's own
 [changelog](https://github.com/ifilot/gameboy-cartridge-reader/blob/master/firmware/32u4/CHANGELOG.md).
 
-## [2.0.0] - 2026-12-06
+## [2.0.0] - 2026-12-07
 
 Needs reader firmware 3.x (`STATUS00`) to write cartridges; the ATF1502
 cartridge is written faster with the `WB` command of firmware 3.1 or later,
